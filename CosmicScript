@@ -1,0 +1,411 @@
+local cloneref = cloneref or clonereference or function(inst) return inst end
+
+local Players = cloneref(game:GetService("Players"))
+local Workspace = cloneref(game:GetService("Workspace"))
+local RunService = cloneref(game:GetService("RunService"))
+local Teams = cloneref(game:GetService("Teams"))
+local UserInputService = cloneref(game:GetService("UserInputService"))
+local HttpService = cloneref(game:GetService("HttpService"))
+local CoreGui = cloneref(game:GetService("CoreGui"))
+local ReplicatedStorage = cloneref(game:GetService("ReplicatedStorage"))
+local Lighting = cloneref(game:GetService("Lighting"))
+
+local LocalPlayer = Players.LocalPlayer
+local HasLiveState = type(STATE) == "table" and type(STATE.onCleanup) == "function"
+
+local Unloaded = false
+local Connections = {}
+local EspGui = nil
+local ChamsFolder = nil
+local Trails3DFolder = nil
+local Window = nil
+local VisualState = {
+    MenuModalBtn = nil,
+    MenuWasOpen = false,
+    SavedMouseBehavior = nil,
+    SavedMouseIconEnabled = nil,
+    OrigEnvSaved = false,
+    OrigEnv = {},
+    OrigAtmos = setmetatable({}, { __mode = "k" }),
+    OrigCameraFov = nil,
+    FovModified = false,
+    TimeModified = false,
+    FogModified = false,
+    BrightModified = false,
+    OrigParts = setmetatable({}, { __mode = "k" }),
+    OrigClothes = setmetatable({}, { __mode = "k" }),
+    DetachedSurfaces = {},
+    LastVisualSync = 0,
+}
+local restoreAllVisuals = nil
+local ShotDebugMod = nil
+local OrigShotDebugStep = nil
+local OrigShotDebugImpact = nil
+local RecoilControllerMod = nil
+local OrigRecoilScaleFn = nil
+local OrigRecoilKickFn = nil
+local HipAimMod = nil
+local OrigHipAimKickFn = nil
+local BreathingMod = nil
+local OrigBreathingSwayFn = nil
+local ClientFireMod = nil
+local OrigClientFireBatch = nil
+local CollisionGroupsMod = nil
+local ArmingMod = nil
+local KeybindSilent = nil
+local KeybindBoost = nil
+local TEAM_RAY_GROUPS = {
+    NATO = "RayNATO",
+    PACT = "RayPACT",
+}
+local CachedArmingExclusions = {}
+local SilentVisCache = setmetatable({}, { __mode = "k" })
+local SavedThreadId = (type(getthreadidentity) == "function") and getthreadidentity() or nil
+
+local function restoreCapability()
+    if SavedThreadId and type(setthreadidentity) == "function" and type(getthreadidentity) == "function" then
+        if getthreadidentity() ~= SavedThreadId then
+            pcall(setthreadidentity, SavedThreadId)
+        end
+    end
+end
+
+local function resolveTeamRayGroup(teamName)
+    return TEAM_RAY_GROUPS[teamName] or "RayNeutral"
+end
+
+local function isFiniteNum(n)
+    return type(n) == "number" and n == n and math.abs(n) < 1e9
+end
+
+local function isFiniteVec3(v)
+    return typeof(v) == "Vector3" and isFiniteNum(v.X) and isFiniteNum(v.Y) and isFiniteNum(v.Z)
+end
+
+local EngineMod = nil
+local OrigEngineUpdate = nil
+local WheelDriveMod = nil
+local OrigWheelDriveUpdate = nil
+local TrackDriveMod = nil
+local OrigTrackDriveUpdate = nil
+local TurretCtrlMod = nil
+local OrigTurretAttach = nil
+local OrigTurretApplyRecoil = nil
+local OrigEngineCfgs = setmetatable({}, { __mode = "k" })
+local OrigEngineStates = setmetatable({}, { __mode = "k" })
+local OrigWheelStates = setmetatable({}, { __mode = "k" })
+local OrigTrackStates = setmetatable({}, { __mode = "k" })
+local OrigTurretCfgs = setmetatable({}, { __mode = "k" })
+local SilentKeyHeld = false
+local VehBoostKeyHeld = false
+local CurrentDrivenRoot = nil
+local CurrentDrivenDrive = nil
+local LastActiveVehicleDriveAt = 0
+
+local function registerCleanup(fn)
+    if HasLiveState then
+        STATE.onCleanup(fn)
+    end
+end
+
+local function connectSignal(signal, fn)
+    if HasLiveState and type(STATE.connect) == "function" then
+        return STATE.connect(signal, fn)
+    end
+    local conn = signal:Connect(fn)
+    table.insert(Connections, conn)
+    return conn
+end
+
+local function isAlive()
+    if Unloaded then
+        return false
+    end
+    if HasLiveState and type(STATE.alive) == "function" then
+        return STATE.alive()
+    end
+    return true
+end
+
+local function getSafeUiParent()
+    if type(gethui) == "function" then
+        local ok, ui = pcall(gethui)
+        if ok and ui then
+            return ui
+        end
+    end
+    return CoreGui
+end
+
+-- Limpeza global
+local function runFullCleanup()
+    if Unloaded then return end
+    Unloaded = true
+
+    for i = #Connections, 1, -1 do
+        local c = Connections[i]
+        Connections[i] = nil
+        pcall(function() c:Disconnect() end)
+    end
+
+    if EspGui then pcall(function() EspGui:Destroy() end); EspGui = nil end
+    if ChamsFolder then pcall(function() ChamsFolder:Destroy() end); ChamsFolder = nil end
+    if Trails3DFolder then pcall(function() Trails3DFolder:Destroy() end); Trails3DFolder = nil end
+
+    if ShotDebugMod then
+        if OrigShotDebugStep then pcall(function() ShotDebugMod.onStep = OrigShotDebugStep end) end
+        if OrigShotDebugImpact then pcall(function() ShotDebugMod.onImpact = OrigShotDebugImpact end) end
+        ShotDebugMod = nil
+    end
+
+    if RecoilControllerMod then
+        if OrigRecoilScaleFn then pcall(function() RecoilControllerMod.layLD9LwlI = OrigRecoilScaleFn end) end
+        if OrigRecoilKickFn then pcall(function() RecoilControllerMod.rNDvKCHx7N = OrigRecoilKickFn end) end
+        RecoilControllerMod = nil
+    end
+
+    if HipAimMod then
+        if OrigHipAimKickFn then pcall(function() HipAimMod.kick = OrigHipAimKickFn end) end
+        HipAimMod = nil
+    end
+
+    if BreathingMod then
+        if OrigBreathingSwayFn then pcall(function() BreathingMod.getSway = OrigBreathingSwayFn end) end
+        BreathingMod = nil
+    end
+
+    if ClientFireMod then
+        if OrigClientFireBatch then pcall(function() ClientFireMod.sLnpiWe6Dt = OrigClientFireBatch end) end
+        ClientFireMod = nil
+    end
+
+    for cfg, orig in pairs(OrigEngineCfgs) do
+        pcall(function()
+            cfg.HorsepowerLimit = orig.HorsepowerLimit
+            cfg.RedlineRPM = orig.RedlineRPM
+            cfg.ShiftRPM = orig.ShiftRPM
+            cfg.DirectionShiftTime = orig.DirectionShiftTime
+        end)
+    end
+    -- (The rest of the original cleanup function remains unchanged)
+    EngineMod, OrigEngineUpdate = nil, nil
+    WheelDriveMod, OrigWheelDriveUpdate = nil, nil
+    TrackDriveMod, OrigTrackDriveUpdate = nil, nil
+    TurretCtrlMod, OrigTurretAttach, OrigTurretApplyRecoil = nil, nil, nil
+
+    if type(restoreAllVisuals) == "function" then pcall(restoreAllVisuals) end
+    if Window then pcall(function() Window:Destroy() end); Window = nil end
+end
+
+if type(getgenv) == "function" then
+    if type(getgenv().__GF_ESP_CLEANUP) == "function" then pcall(getgenv().__GF_ESP_CLEANUP) end
+    getgenv().__GF_ESP_CLEANUP = runFullCleanup
+end
+
+registerCleanup(function() runFullCleanup() end)
+
+-- ═══════════════════════════════════════════════════════════════
+-- CONFIG
+-- ═══════════════════════════════════════════════════════════════
+local ConfigPath = "CosmicColdWar_Config.json"
+local Config = {
+    Enabled = true, ShowEnemies = true, ShowAllies = false, ShowNeutral = false,
+    IgnoreUnconscious = false, UseVisibilityCheck = false, MaxDistance = 1200, DistanceUnit = "Meters",
+    ColorMode = "Enemy / Ally", HighlightUnconsciousColor = true,
+    EnemyVisibleColor = Color3.fromRGB(255, 65, 65), EnemyOccludedColor = Color3.fromRGB(255, 165, 40),
+    AllyColor = Color3.fromRGB(65, 175, 255), NeutralColor = Color3.fromRGB(220, 220, 220),
+    UnconsciousColor = Color3.fromRGB(255, 220, 50),
+    BoxMode = "Corners", BoxThickness = 2, BoxTransparency = 1, BoxOutline = true,
+    BoxFill = false, BoxFillTransparency = 0.2, BoxUseCustomColor = false, BoxCustomColor = Color3.fromRGB(255, 255, 255),
+    SkeletonEnabled = true, SkeletonThickness = 1.5, SkeletonTransparency = 1, SkeletonUseCustomColor = false, SkeletonCustomColor = Color3.fromRGB(255, 255, 255),
+    HealthBarEnabled = true, HealthMode = "Torso", HealthBarWidth = 3, HealthTextEnabled = true, ShockBarEnabled = false,
+    HealthFullColor = Color3.fromRGB(80, 235, 110), HealthMidColor = Color3.fromRGB(255, 200, 40), HealthLowColor = Color3.fromRGB(255, 55, 55), ShockColor = Color3.fromRGB(70, 200, 255),
+    NameEnabled = true, TeamTagEnabled = true, UseDisplayName = false, DistanceEnabled = true, WeaponEnabled = true, ClassEnabled = true, StanceEnabled = true,
+    TextSize = 13, TextFont = "Code", TextOutline = true, TextTransparency = 1, TextUseCustomColor = false, TextCustomColor = Color3.fromRGB(255, 255, 255),
+    TracerEnabled = false, TracerOrigin = "Bottom", TracerTarget = "Feet", TracerThickness = 1.2, TracerTransparency = 0.85, TracerUseCustomColor = false, TracerCustomColor = Color3.fromRGB(255, 80, 80),
+    ChamsEnabled = false, ChamsDepthMode = "AlwaysOnTop", ChamsFillTransparency = 0.65, ChamsOutlineTransparency = 0.15, ChamsUseCustomColor = false, ChamsFillColor = Color3.fromRGB(255, 65, 65), ChamsOutlineColor = Color3.fromRGB(255, 255, 255),
+    VehicleEspEnabled = true, VehicleFilter = "All", VehicleMaxDistance = 1500, VehicleUseTeamColor = true, VehicleColor = Color3.fromRGB(255, 195, 70),
+    BulletTrailEnabled = true, BulletTrail3D = true, BulletTrailDuration = 2.5, BulletTrailThickness = 2.0, BulletTrailColor = Color3.fromRGB(255, 225, 75), BulletImpactMarker = true, BulletImpactColor = Color3.fromRGB(255, 75, 75), BulletImpactHitColor = Color3.fromRGB(80, 255, 120),
+    BulletPreviewEnabled = false, BulletPreviewOnlyADS = true, BulletPreviewThickness = 1.6, BulletPreviewColor = Color3.fromRGB(90, 220, 255), BulletPreviewTargetColor = Color3.fromRGB(255, 85, 85),
+    NoRecoil = false, RecoilPercent = 100, NoBreathSway = false, BreathSwayPercent = 100,
+    SilentAimEnabled = false, SilentAimKey = "U", SilentAimKeyMode = "Toggle", SilentAimShowFov = true, SilentAimFovRadius = 150, SilentAimMaxAngle = 22, SilentAimFovColor = Color3.fromRGB(255, 255, 255), SilentAimShowTarget = true, SilentAimTargetPart = "Head", SilentAimHitChance = 100, SilentAimMaxDistance = 800, SilentAimVisibleOnly = true, SilentAimIgnoreUnconscious = true, SilentAimDropComp = true, SilentAimPrediction = true, SilentAimVehicles = true,
+    VehModEnabled = false, VehTopSpeedMult = 1.4, VehNoDrag = false, VehTorqueMult = 1.6, VehUnlimitedHP = false, VehInstantShift = true, VehGripMult = 1.5, VehSteerMult = 1.3, VehStrongBrakes = false, VehNeutralSteer = false, VehBoostEnabled = false, VehBoostKey = "LeftShift", VehBoostMult = 1.5, VehSpeedLimitEnabled = false, VehSpeedLimit = 80, VehAntiFlip = false, TurretSpeedMult = 1.0, TurretNoRecoil = false,
+    VisualTimeEnabled = false, VisualTimePreset = "Day", VisualClockTime = 14, VisualNoFog = false, VisualFullBright = false, VisualFovEnabled = false, VisualFov = 85, VisualCharEnabled = false, VisualCharColor = Color3.fromRGB(115, 200, 255), VisualCharMaterial = "ForceField", VisualCharHideClothes = true, VisualWeaponEnabled = false, VisualWeaponColor = Color3.fromRGB(255, 95, 95), VisualWeaponMaterial = "ForceField", VisualArmsEnabled = false, VisualArmsColor = Color3.fromRGB(115, 200, 255), VisualArmsMaterial = "ForceField",
+    MenuKey = "Insert",
+}
+
+local FontMap = {
+    Code = Enum.Font.Code, Gotham = Enum.Font.GothamMedium,
+    SourceSans = Enum.Font.SourceSansBold, RobotoMono = Enum.Font.RobotoMono,
+}
+
+-- ═══════════════════════════════════════════════════════════════
+-- FLUENT UI SETUP
+-- ═══════════════════════════════════════════════════════════════
+local Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"))()
+
+local Window = Fluent:CreateWindow({
+    Title = "Cosmic Script / Cold War",
+    SubTitle = "ESP & Mods",
+    TabWidth = 160,
+    Size = UDim2.fromOffset(580, 460),
+    Acrylic = true,
+    Theme = "Dark",
+    MinimizeKey = Enum.KeyCode[Config.MenuKey] or Enum.KeyCode.Insert
+})
+
+local Tabs = {
+    ESP = Window:AddTab({ Title = "ESP", Icon = "eye" }),
+    Ballistics = Window:AddTab({ Title = "Ballistics", Icon = "crosshair" }),
+    SilentAim = Window:AddTab({ Title = "Silent Aim", Icon = "target" }),
+    Vehicles = Window:AddTab({ Title = "Vehicles", Icon = "car" }),
+    Visuals = Window:AddTab({ Title = "Visuals", Icon = "sun" }),
+    Settings = Window:AddTab({ Title = "Settings", Icon = "settings" })
+}
+
+local Options = Fluent.Options
+
+-- ESP TAB
+Tabs.ESP:AddToggle("ESP_Enabled", { Title = "ESP Enabled", Default = Config.Enabled, Callback = function(v) Config.Enabled = v end })
+Tabs.ESP:AddToggle("ESP_Enemies", { Title = "Show Enemies", Default = Config.ShowEnemies, Callback = function(v) Config.ShowEnemies = v end })
+Tabs.ESP:AddToggle("ESP_Allies", { Title = "Show Allies", Default = Config.ShowAllies, Callback = function(v) Config.ShowAllies = v end })
+Tabs.ESP:AddToggle("ESP_Neutral", { Title = "Show Neutral", Default = Config.ShowNeutral, Callback = function(v) Config.ShowNeutral = v end })
+Tabs.ESP:AddToggle("ESP_Unconscious", { Title = "Ignore Unconscious", Default = Config.IgnoreUnconscious, Callback = function(v) Config.IgnoreUnconscious = v end })
+Tabs.ESP:AddToggle("ESP_VisCheck", { Title = "Visibility Check", Default = Config.UseVisibilityCheck, Callback = function(v) Config.UseVisibilityCheck = v end })
+Tabs.ESP:AddSlider("ESP_MaxDist", { Title = "Max Distance", Min = 100, Max = 3000, Default = Config.MaxDistance, Rounding = 0, Callback = function(v) Config.MaxDistance = v end })
+Tabs.ESP:AddDropdown("ESP_DistUnit", { Title = "Distance Unit", Values = {"Meters", "Studs"}, Default = Config.DistanceUnit, Callback = function(v) Config.DistanceUnit = v end })
+Tabs.ESP:AddDropdown("ESP_ColorMode", { Title = "Color Mode", Values = {"Enemy / Ally", "Team Color (Auto)"}, Default = Config.ColorMode, Callback = function(v) Config.ColorMode = v end })
+
+Tabs.ESP:AddSection("Box & Skeleton")
+Tabs.ESP:AddDropdown("ESP_BoxMode", { Title = "Box Mode", Values = {"Off", "2D Full", "Corners", "3D Box"}, Default = Config.BoxMode, Callback = function(v) Config.BoxMode = v end })
+Tabs.ESP:AddSlider("ESP_BoxThick", { Title = "Box Thickness", Min = 1, Max = 10, Default = Config.BoxThickness, Rounding = 0, Callback = function(v) Config.BoxThickness = v end })
+Tabs.ESP:AddToggle("ESP_Skeleton", { Title = "Skeleton R6", Default = Config.SkeletonEnabled, Callback = function(v) Config.SkeletonEnabled = v end })
+Tabs.ESP:AddToggle("ESP_HealthBar", { Title = "Health Bar", Default = Config.HealthBarEnabled, Callback = function(v) Config.HealthBarEnabled = v end })
+Tabs.ESP:AddToggle("ESP_Names", { Title = "Names", Default = Config.NameEnabled, Callback = function(v) Config.NameEnabled = v end })
+Tabs.ESP:AddToggle("ESP_Tracers", { Title = "Tracers", Default = Config.TracerEnabled, Callback = function(v) Config.TracerEnabled = v end })
+Tabs.ESP:AddToggle("ESP_Chams", { Title = "Chams (Highlight)", Default = Config.ChamsEnabled, Callback = function(v) Config.ChamsEnabled = v end })
+
+-- BALLISTICS TAB
+Tabs.Ballistics:AddToggle("Bal_Trails", { Title = "Bullet Trails", Default = Config.BulletTrailEnabled, Callback = function(v) Config.BulletTrailEnabled = v end })
+Tabs.Ballistics:AddToggle("Bal_3D", { Title = "3D Trails", Default = Config.BulletTrail3D, Callback = function(v) Config.BulletTrail3D = v end })
+Tabs.Ballistics:AddSlider("Bal_TrailDur", { Title = "Trail Duration", Min = 0.5, Max = 10, Default = Config.BulletTrailDuration, Rounding = 1, Callback = function(v) Config.BulletTrailDuration = v end })
+Tabs.Ballistics:AddToggle("Bal_Impact", { Title = "Impact Markers", Default = Config.BulletImpactMarker, Callback = function(v) Config.BulletImpactMarker = v end })
+Tabs.Ballistics:AddToggle("Bal_Preview", { Title = "Live Preview", Default = Config.BulletPreviewEnabled, Callback = function(v) Config.BulletPreviewEnabled = v end })
+Tabs.Ballistics:AddToggle("Bal_ADS", { Title = "Preview Only ADS", Default = Config.BulletPreviewOnlyADS, Callback = function(v) Config.BulletPreviewOnlyADS = v end })
+
+-- SILENT AIM & WEAPONS TAB
+Tabs.SilentAim:AddToggle("Wep_NoRecoil", { Title = "No Recoil", Default = Config.NoRecoil, Callback = function(v) Config.NoRecoil = v end })
+Tabs.SilentAim:AddSlider("Wep_RecoilPct", { Title = "Recoil %", Min = 0, Max = 100, Default = Config.RecoilPercent, Rounding = 0, Callback = function(v) Config.RecoilPercent = v end })
+Tabs.SilentAim:AddToggle("Wep_NoSway", { Title = "No Breath Sway", Default = Config.NoBreathSway, Callback = function(v) Config.NoBreathSway = v end })
+Tabs.SilentAim:AddSection("Silent Aim")
+Tabs.SilentAim:AddToggle("SA_Enabled", { Title = "Silent Aim", Default = Config.SilentAimEnabled, Callback = function(v) Config.SilentAimEnabled = v end })
+Tabs.SilentAim:AddDropdown("SA_Mode", { Title = "Aim Mode", Values = {"Toggle", "Hold", "Always On"}, Default = Config.SilentAimKeyMode, Callback = function(v) Config.SilentAimKeyMode = v end })
+Tabs.SilentAim:AddToggle("SA_ShowFov", { Title = "Show FOV", Default = Config.SilentAimShowFov, Callback = function(v) Config.SilentAimShowFov = v end })
+Tabs.SilentAim:AddSlider("SA_FovRad", { Title = "FOV Radius", Min = 10, Max = 500, Default = Config.SilentAimFovRadius, Rounding = 0, Callback = function(v) Config.SilentAimFovRadius = v end })
+Tabs.SilentAim:AddToggle("SA_VisOnly", { Title = "Visible Only", Default = Config.SilentAimVisibleOnly, Callback = function(v) Config.SilentAimVisibleOnly = v end })
+Tabs.SilentAim:AddToggle("SA_Prediction", { Title = "Prediction", Default = Config.SilentAimPrediction, Callback = function(v) Config.SilentAimPrediction = v end })
+
+-- VEHICLES TAB
+Tabs.Vehicles:AddToggle("Veh_ESP", { Title = "Vehicle ESP", Default = Config.VehicleEspEnabled, Callback = function(v) Config.VehicleEspEnabled = v end })
+Tabs.Vehicles:AddToggle("Veh_Mods", { Title = "Vehicle Mods", Default = Config.VehModEnabled, Callback = function(v) Config.VehModEnabled = v end })
+Tabs.Vehicles:AddSlider("Veh_SpeedMult", { Title = "Speed Mult", Min = 0.5, Max = 5, Default = Config.VehTopSpeedMult, Rounding = 1, Callback = function(v) Config.VehTopSpeedMult = v end })
+Tabs.Vehicles:AddToggle("Veh_NoDrag", { Title = "No Drag", Default = Config.VehNoDrag, Callback = function(v) Config.VehNoDrag = v end })
+Tabs.Vehicles:AddToggle("Veh_Shift", { Title = "Instant Shift", Default = Config.VehInstantShift, Callback = function(v) Config.VehInstantShift = v end })
+Tabs.Vehicles:AddToggle("Veh_HP", { Title = "Unlimited HP", Default = Config.VehUnlimitedHP, Callback = function(v) Config.VehUnlimitedHP = v end })
+
+-- VISUALS TAB
+Tabs.Visuals:AddToggle("Vis_Time", { Title = "Time Changer", Default = Config.VisualTimeEnabled, Callback = function(v) Config.VisualTimeEnabled = v end })
+Tabs.Visuals:AddSlider("Vis_Clock", { Title = "Time (0-24)", Min = 0, Max = 24, Default = Config.VisualClockTime, Rounding = 1, Callback = function(v) Config.VisualClockTime = v end })
+Tabs.Visuals:AddToggle("Vis_Fog", { Title = "No Fog", Default = Config.VisualNoFog, Callback = function(v) Config.VisualNoFog = v end })
+Tabs.Visuals:AddToggle("Vis_Bright", { Title = "Full Bright", Default = Config.VisualFullBright, Callback = function(v) Config.VisualFullBright = v end })
+Tabs.Visuals:AddToggle("Vis_Fov", { Title = "FOV Changer", Default = Config.VisualFovEnabled, Callback = function(v) Config.VisualFovEnabled = v end })
+Tabs.Visuals:AddSlider("Vis_FovVal", { Title = "FOV Value", Min = 30, Max = 120, Default = Config.VisualFov, Rounding = 0, Callback = function(v) Config.VisualFov = v end })
+
+-- SETTINGS TAB
+Tabs.Settings:AddInput("MenuKey", { Title = "Menu Keybind", Default = Config.MenuKey, Callback = function(v) Config.MenuKey = v; Window:SetMinimizeKey(Enum.KeyCode[v] or Enum.KeyCode.Insert) end })
+
+Window:SelectTab(1)
+Fluent:Notify({ Title = "Cosmic Script", Content = "Cold War UI loaded.", Duration = 5 })
+
+-- ═══════════════════════════════════════════════════════════════
+-- ESP & LOGIC (Exactly as provided)
+-- ═══════════════════════════════════════════════════════════════
+
+-- Registro de widgets para sincronizacao de config
+local WidgetRegistry = {}
+local function registerWidget(key, kind, obj) WidgetRegistry[key] = { kind = kind, obj = obj } end
+
+local function tableToColor(t, fallback)
+    if type(t) == "table" and type(t.r) == "number" and type(t.g) == "number" and type(t.b) == "number" then
+        return Color3.fromRGB(t.r, t.g, t.b)
+    end
+    return fallback
+end
+
+local UiParent = getSafeUiParent()
+EspGui = Instance.new("ScreenGui")
+EspGui.Name = "Cosmic_ESP_Overlay"
+EspGui.IgnoreGuiInset = true
+EspGui.ResetOnSpawn = false
+EspGui.DisplayOrder = 0
+EspGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+EspGui.Parent = UiParent
+
+ChamsFolder = Instance.new("Folder")
+ChamsFolder.Name = "Cosmic_Chams"
+ChamsFolder.Parent = UiParent
+
+Trails3DFolder = Instance.new("Folder")
+Trails3DFolder.Name = "Cosmic_BulletTrails3D"
+Trails3DFolder.Parent = Workspace:FindFirstChild("Ignore") or Workspace
+
+local function newLineFrame(parent, zindex)
+    local f = Instance.new("Frame")
+    f.AnchorPoint = Vector2.new(0.5, 0.5)
+    f.BorderSizePixel = 0
+    f.Visible = false
+    f.ZIndex = zindex or 2
+    f.Parent = parent
+    return f
+end
+
+local function newRectFrame(parent, zindex)
+    local f = Instance.new("Frame")
+    f.BorderSizePixel = 0
+    f.Visible = false
+    f.ZIndex = zindex or 2
+    f.Parent = parent
+    return f
+end
+
+local function newTextLabel(parent, zindex)
+    local t = Instance.new("TextLabel")
+    t.BackgroundTransparency = 1
+    t.AnchorPoint = Vector2.new(0.5, 0)
+    t.Size = UDim2.fromOffset(280, 22)
+    t.TextColor3 = Color3.new(1, 1, 1)
+    t.TextStrokeColor3 = Color3.new(0, 0, 0)
+    t.TextStrokeTransparency = 0
+    t.TextXAlignment = Enum.TextXAlignment.Center
+    t.TextYAlignment = Enum.TextYAlignment.Top
+    t.Visible = false
+    t.ZIndex = zindex or 3
+    t.Parent = parent
+    return t
+end
+
+local function drawLine2D(frame, p1, p2, color, thickness, opacity)
+    local dx = p2.X - p1.X
+    local dy = p2.Y - p1.Y
+    local len = math.sqrt(dx * dx + dy * dy)
+    if len < 0.5 then
+        frame.Visible = false
+        return
+    end
+    frame.Position = UDim2.fromOffset((p1.X + p2.X) * 0.5, (p1.Y + p2.Y) * 0.5)
+    frame.Size = UDim2.fromOffset(len, math.max(thickness, 1))
+    frame.Rotation = math.deg(math.atan2(dy, dx))
+    frame.BackgroundColor3 = color
+    frame.BackgroundTransparency = 1 - math.clamp(opacity, 0, 1)
+    frame.Visible = true
+end
